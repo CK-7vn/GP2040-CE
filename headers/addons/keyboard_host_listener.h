@@ -38,7 +38,12 @@ private:
     uint8_t getKeycodeFromModifier(uint8_t modifier);
     void preprocess_report();
     void process_kbd_report(uint8_t dev_addr, hid_keyboard_report_t const *report);
-    void process_mouse_report(uint8_t dev_addr, hid_mouse_report_t const *report);
+    void process_mouse_report(uint8_t dev_addr, uint8_t const *report, uint16_t len);
+    // Walks the mouse HID report descriptor to locate the X/Y/wheel fields.
+    // Needed because gaming mice (e.g. Razer) report 16-bit motion at offsets
+    // the fixed boot-mouse struct can't read; boot protocol is often ignored.
+    void parse_mouse_descriptor(uint8_t const *desc, uint16_t len);
+    int32_t extract_mouse_field(uint8_t const *report, uint16_t len, uint16_t bitOffset, uint8_t bitSize, bool isSigned);
     uint16_t scaleMouseToJoystick(int8_t mouseVal);
     KeyboardButtonMapping _keyboard_host_mapDpadUp;
     KeyboardButtonMapping _keyboard_host_mapDpadDown;
@@ -80,6 +85,23 @@ private:
     int16_t mouseY;
     int16_t mouseZ;
     bool mouseActive;
+    // Mouse-aim: deltas collected per frame -> low-passed velocity -> deflection
+    float mousePendingX;
+    float mousePendingY;
+    float mouseVelX;
+    float mouseVelY;
+    uint32_t mouseAimLastMs;
+    // Parsed mouse report layout (from parse_mouse_descriptor)
+    bool _mouse_report_parsed;
+    uint8_t _mouse_report_id;
+    uint16_t _mouse_x_offset;
+    uint8_t _mouse_x_size;
+    bool _mouse_x_signed;
+    uint16_t _mouse_y_offset;
+    uint8_t _mouse_y_size;
+    bool _mouse_y_signed;
+    uint16_t _mouse_wheel_offset;
+    uint8_t _mouse_wheel_size;
 };
 
 #endif  // _KeyboardHost_H_

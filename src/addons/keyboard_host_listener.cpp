@@ -8,6 +8,12 @@
 #define MOUSE_SCALE_FACTOR (GAMEPAD_JOYSTICK_MID / 127)
 #define GAMEPAD_JOYSTICK_MIN_I32 static_cast<int32_t>(GAMEPAD_JOYSTICK_MIN)
 #define GAMEPAD_JOYSTICK_MAX_I32 static_cast<int32_t>(GAMEPAD_JOYSTICK_MAX)
+// Mouse-aim: direct velocity mapping (deflection tracks current mouse speed, no
+// momentum/accumulation) run through a light low-pass to remove jank. Feels like
+// a mouse, not a stick. ponytail: tune gain via mouseSensitivity in webconfig;
+// SMOOTH_MS (filter/return-to-center time constant) needs a reflash to change.
+#define MOUSE_VEL_GAIN_BASE 3000.0f
+#define MOUSE_VEL_SMOOTH_MS 25.0f
 
 void KeyboardHostListener::setup() {
   const KeyboardHostOptions& keyboardHostOptions = Storage::getInstance().getAddonOptions().keyboardHostOptions;
@@ -76,6 +82,12 @@ void KeyboardHostListener::setup() {
   mouseY = 0;
   mouseZ = 0;
   mouseActive = false;
+  _mouse_report_parsed = false;
+  mousePendingX = 0.0f;
+  mousePendingY = 0.0f;
+  mouseVelX = 0.0f;
+  mouseVelY = 0.0f;
+  mouseAimLastMs = 0;
 }
 
 void KeyboardHostListener::process() {
@@ -102,12 +114,42 @@ void KeyboardHostListener::process() {
         gamepad->auxState.sensors.mouse.y = mouseY;
         gamepad->auxState.sensors.mouse.z = mouseZ;
         mouseActive = false;
-    } else if(mouseResetNextTimer < getMillis()) {
-        // Since mouse position reports only happen when the mouse is moved, we need to reset the position manually
-       _keyboard_host_state.lx = joystickMid;
-       _keyboard_host_state.ly = joystickMid;
-       _keyboard_host_state.rx = joystickMid;
-       _keyboard_host_state.ry = joystickMid;
+    }
+
+    // Direct velocity mapping: deflection follows current mouse speed (counts/ms)
+    // low-passed over MOUSE_VEL_SMOOTH_MS. No accumulation, so it tracks the mouse
+    // and glides back to center the moment you stop -- mouse feel, de-janked.
+    uint32_t now = getMillis();
+    uint32_t dt = now - mouseAimLastMs;
+    mouseAimLastMs = now;
+    if (dt == 0) dt = 1;
+    if (dt > 100) dt = 100;
+    float rateX = mousePendingX / (float)dt;
+    float rateY = mousePendingY / (float)dt;
+    mousePendingX = 0.0f;
+    mousePendingY = 0.0f;
+    float alpha = (float)dt / ((float)dt + MOUSE_VEL_SMOOTH_MS);
+    mouseVelX += (rateX - mouseVelX) * alpha;
+    mouseVelY += (rateY - mouseVelY) * alpha;
+    if (mouseVelX > -0.0005f && mouseVelX < 0.0005f) mouseVelX = 0.0f;
+    if (mouseVelY > -0.0005f && mouseVelY < 0.0005f) mouseVelY = 0.0f;
+
+    float gain = mouseSensitivityScale * MOUSE_VEL_GAIN_BASE;
+    float lim = (float)(GAMEPAD_JOYSTICK_MAX - joystickMid);
+    float ax = std::clamp(mouseVelX * gain, -lim, lim);
+    float ay = std::clamp(mouseVelY * gain, -lim, lim);
+    uint16_t vx = (uint16_t)(joystickMid + ax);
+    uint16_t vy = (uint16_t)(joystickMid + ay);
+    if (mouseMovementMode == MOUSE_MOVEMENT_RIGHT_ANALOG) {
+        _keyboard_host_state.rx = vx;
+        _keyboard_host_state.ry = vy;
+        gamepad->state.rx = vx;
+        gamepad->state.ry = vy;
+    } else if (mouseMovementMode == MOUSE_MOVEMENT_LEFT_ANALOG) {
+        _keyboard_host_state.lx = vx;
+        _keyboard_host_state.ly = vy;
+        gamepad->state.lx = vx;
+        gamepad->state.ly = vy;
     }
   }
 }
@@ -127,6 +169,10 @@ void KeyboardHostListener::mount(uint8_t dev_addr, uint8_t instance, uint8_t con
         _mouse_host_mounted = true;
         _mouse_dev_addr = dev_addr;
         _mouse_instance = instance;
+        // Parse the report descriptor to find the real X/Y/wheel field offsets.
+        // Gaming mice (Razer et al.) report 16-bit motion in a vendor layout the
+        // fixed boot-mouse struct can't read, and ignore Set_Protocol(BOOT).
+        parse_mouse_descriptor(desc_report, desc_len);
     }
 }
 
@@ -153,7 +199,7 @@ if ( _keyboard_host_mounted == false && _mouse_host_mounted == false )
   if ( _keyboard_host_mounted == true && _keyboard_dev_addr == dev_addr && _keyboard_instance == instance ) {
     process_kbd_report(dev_addr, (hid_keyboard_report_t const*) report );
   } else if ( _mouse_host_mounted == true && _mouse_dev_addr == dev_addr && _mouse_instance == instance) {
-    process_mouse_report(dev_addr, (hid_mouse_report_t const*) report );
+    process_mouse_report(dev_addr, report, len );
   }
 }
 
@@ -248,35 +294,127 @@ uint16_t KeyboardHostListener::scaleMouseToJoystick(int8_t mouseVal) {
   return std::clamp(result, GAMEPAD_JOYSTICK_MIN_I32, GAMEPAD_JOYSTICK_MAX_I32);
 }
 
-void KeyboardHostListener::process_mouse_report(uint8_t dev_addr, hid_mouse_report_t const * report)
-{
-  preprocess_report();
+// Reads a little-endian bitfield from the report and sign-extends if needed.
+int32_t KeyboardHostListener::extract_mouse_field(uint8_t const *report, uint16_t len, uint16_t bitOffset, uint8_t bitSize, bool isSigned) {
+  uint32_t val = 0;
+  for (uint8_t b = 0; b < bitSize && b < 32; b++) {
+    uint16_t bit = bitOffset + b;
+    if ((bit >> 3) >= len) break;
+    if (report[bit >> 3] & (1u << (bit & 7))) val |= (1u << b);
+  }
+  if (isSigned && bitSize < 32 && (val & (1u << (bitSize - 1)))) {
+    val |= ~((1u << bitSize) - 1);  // sign extend
+  }
+  return (int32_t)val;
+}
 
-  //------------- button state  -------------//
+// Minimal HID report descriptor walker: records the bit offset/size of the
+// Generic Desktop X (0x30), Y (0x31) and Wheel (0x38) usages in the mouse's
+// Input report. Only Input items advance the bit cursor.
+void KeyboardHostListener::parse_mouse_descriptor(uint8_t const *desc, uint16_t len) {
+  _mouse_report_parsed = false;
+  _mouse_report_id = 0;
+  _mouse_x_size = _mouse_y_size = _mouse_wheel_size = 0;
+
+  uint32_t usagePage = 0, reportSize = 0, reportCount = 0;
+  int32_t  logicalMin = 0;
+  uint8_t  reportId = 0;
+  uint16_t bitPos = 0;
+  uint32_t usages[16]; uint8_t usageCount = 0;
+  uint32_t usageMin = 0; bool haveRange = false;
+
+  uint16_t i = 0;
+  while (i < len) {
+    uint8_t prefix = desc[i++];
+    if (prefix == 0xFE) break;  // long item: unsupported, stop
+    uint8_t bSize = prefix & 0x03; if (bSize == 3) bSize = 4;
+    uint8_t bType = (prefix >> 2) & 0x03;
+    uint8_t bTag  = (prefix >> 4) & 0x0F;
+    uint32_t data = 0;
+    for (uint8_t k = 0; k < bSize && (i + k) < len; k++) data |= (uint32_t)desc[i + k] << (8 * k);
+    int32_t sdata = (int32_t)data;
+    if (bSize == 1 && (data & 0x80)) sdata = (int8_t)data;
+    else if (bSize == 2 && (data & 0x8000)) sdata = (int16_t)data;
+    i += bSize;
+
+    if (bType == 0) {            // Main
+      if (bTag == 0x08) {        // Input
+        bool isConst = data & 0x01;
+        bool isVar   = data & 0x02;
+        if (!isConst && isVar && usagePage == 0x01) {
+          for (uint32_t f = 0; f < reportCount; f++) {
+            uint32_t usage = haveRange ? (usageMin + f)
+                           : (f < usageCount ? usages[f] : 0);
+            uint16_t off = bitPos + f * reportSize;
+            if (usage == 0x30) { _mouse_x_offset = off; _mouse_x_size = reportSize; _mouse_x_signed = (logicalMin < 0); _mouse_report_id = reportId; }
+            else if (usage == 0x31) { _mouse_y_offset = off; _mouse_y_size = reportSize; _mouse_y_signed = (logicalMin < 0); }
+            else if (usage == 0x38) { _mouse_wheel_offset = off; _mouse_wheel_size = reportSize; }
+          }
+        }
+        bitPos += reportSize * reportCount;
+        usageCount = 0; haveRange = false;
+      } else if (bTag == 0x09 || bTag == 0x0B) {  // Output / Feature: consume locals only
+        usageCount = 0; haveRange = false;
+      }
+      // Collection (0x0A) / End Collection (0x0C): nothing
+    } else if (bType == 1) {     // Global
+      switch (bTag) {
+        case 0x00: usagePage = data; break;
+        case 0x01: logicalMin = sdata; break;
+        case 0x07: reportSize = data; break;
+        case 0x08: reportId = data; bitPos = 8; break;  // report id byte precedes fields
+        case 0x09: reportCount = data; break;
+      }
+    } else if (bType == 2) {     // Local
+      switch (bTag) {
+        case 0x00: if (usageCount < 16) usages[usageCount++] = data; break;
+        case 0x01: usageMin = data; haveRange = true; break;
+      }
+    }
+  }
+  if (_mouse_x_size && _mouse_y_size) _mouse_report_parsed = true;
+}
+
+void KeyboardHostListener::process_mouse_report(uint8_t dev_addr, uint8_t const * report, uint16_t len)
+{
+  if (len == 0) return;
+  preprocess_report();
+  const hid_mouse_report_t *boot = (const hid_mouse_report_t *) report;
+
+  //------------- button state (byte 0 in both boot and standard layouts) ----//
+  uint8_t buttons = report[0];
   _keyboard_host_state.buttons |=
-      (report->buttons & MOUSE_BUTTON_LEFT   ?   mouseLeftMapping : _keyboard_host_state.buttons)
-    | (report->buttons & MOUSE_BUTTON_MIDDLE ? mouseMiddleMapping : _keyboard_host_state.buttons)
-    | (report->buttons & MOUSE_BUTTON_RIGHT  ?  mouseRightMapping : _keyboard_host_state.buttons)
+      (buttons & MOUSE_BUTTON_LEFT   ?   mouseLeftMapping : _keyboard_host_state.buttons)
+    | (buttons & MOUSE_BUTTON_MIDDLE ? mouseMiddleMapping : _keyboard_host_state.buttons)
+    | (buttons & MOUSE_BUTTON_RIGHT  ?  mouseRightMapping : _keyboard_host_state.buttons)
   ;
 
   //------------- cursor movement -------------//
-  mouseX = report->x;
-  mouseY = report->y;
-  mouseZ = report->wheel;
+  int32_t dx, dy, dz;
+  bool useParsed = _mouse_report_parsed &&
+                   (_mouse_report_id == 0 || report[0] == _mouse_report_id);
+  if (useParsed) {
+    dx = extract_mouse_field(report, len, _mouse_x_offset, _mouse_x_size, _mouse_x_signed);
+    dy = extract_mouse_field(report, len, _mouse_y_offset, _mouse_y_size, _mouse_y_signed);
+    dz = _mouse_wheel_size ? extract_mouse_field(report, len, _mouse_wheel_offset, _mouse_wheel_size, true) : 0;
+  } else {
+    dx = boot->x; dy = boot->y; dz = boot->wheel;
+  }
+  // Clamp to int8 so the existing sensitivity scaling stays valid for 16-bit mice.
+  int8_t cx = dx > 127 ? 127 : (dx < -127 ? -127 : (int8_t)dx);
+  int8_t cy = dy > 127 ? 127 : (dy < -127 ? -127 : (int8_t)dy);
+
+  mouseX = cx;
+  mouseY = cy;
+  mouseZ = dz;
   mouseActive = true;
 
   if (mouseMovementMode == MOUSE_MOVEMENT_NONE) {
     return;
   }
 
-  mouseResetNextTimer = getMillis() + mouseResetMS;
-  //-------- report correct analog move --------// (by Pelsin)
-  if (mouseMovementMode == MOUSE_MOVEMENT_LEFT_ANALOG) {
-    _keyboard_host_state.lx = scaleMouseToJoystick(report->x);
-    _keyboard_host_state.ly = scaleMouseToJoystick(report->y);
-  } else if (mouseMovementMode == MOUSE_MOVEMENT_RIGHT_ANALOG) {
-    _keyboard_host_state.rx = scaleMouseToJoystick(report->x);
-    _keyboard_host_state.ry = scaleMouseToJoystick(report->y);
-  }
-
+  // Collect raw motion for this frame; process() turns it into a smoothed
+  // velocity -> stick deflection (direct mouse feel, no accumulation/momentum).
+  mousePendingX += (float)cx;
+  mousePendingY += (float)cy;
 }
